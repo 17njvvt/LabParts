@@ -1,6 +1,7 @@
 """Search an offline collection of Markdown equipment cards."""
 import argparse
-from collections import Counter
+import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -49,11 +50,12 @@ def fail(error):
     raise error
 
 
-def catalog(root):
+def scan(root):
+    """Collect per-card diagnostics. Abort on directory traversal failures."""
     root = Path(root)
     if not root.is_dir() or linked(root):
         raise ValueError("choose an ordinary directory")
-    items = []
+    items, errors, locations = [], [], {}
     for folder, dirs, files in os.walk(root, onerror=fail):
         base = Path(folder)
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not linked(base / d))
@@ -61,21 +63,51 @@ def catalog(root):
             path = base / name
             if name.startswith(".") or not name.casefold().endswith(".part.md"):
                 continue
-            if not linked(path) and path.is_file():
-                items.append(parse_card(path, root))
-    counts = Counter(fold(x["id"]) for x in items)
-    duplicates = sorted(k for k, n in counts.items() if n > 1)
-    if duplicates:
-        raise ValueError("duplicate IDs: " + ", ".join(duplicates))
-    return sorted(items, key=lambda x: fold(x["id"]))
+            try:
+                if linked(path) or not path.is_file():
+                    continue
+                item = parse_card(path, root)
+            except (OSError, ValueError) as exc:
+                if isinstance(exc, OSError):
+                    message = "cannot read card"
+                elif isinstance(exc, UnicodeDecodeError):
+                    message = "invalid UTF-8"
+                else:
+                    message = str(exc)
+                errors.append({"paths": [path.relative_to(root).as_posix()], "error": message})
+                continue
+            items.append(item)
+            locations.setdefault(fold(item["id"]), []).append(item["path"])
+    for key, paths in sorted(locations.items()):
+        if len(paths) > 1:
+            errors.append({"paths": paths, "error": f"duplicate IDs: {key}"})
+    return sorted(items, key=lambda x: fold(x["id"])), errors
 
 
-def search(items, terms, any_term=False):
+def diagnostic(error):
+    return error["error"] + " (" + ", ".join(error["paths"]) + ")"
+
+
+def catalog(root):
+    items, errors = scan(root)
+    if errors:
+        raise ValueError(diagnostic(errors[0]))
+    return items
+
+
+def search(items, terms, any_term=False, *, tags=(), category=None):
     match = any if any_term else all
+    required = {fold(tag.strip()) for tag in tags}
+    wanted = fold(category.strip()) if category is not None else None
+    terms = [(term, fold(term)) for term in terms]
     for card in items:
+        if wanted is not None and fold(card["category"]) != wanted:
+            continue
+        if required and not required.issubset(map(fold, card["tags"])):
+            continue
         fields = {k: fold(" ".join(v) if isinstance(v, list) else v)
                   for k, v in card.items()}
-        hits = {t: [k for k, v in fields.items() if fold(t) in v] for t in terms}
+        hits = {t: [k for k, v in fields.items() if needle in v] for t, needle in terms}
         if not terms or match(hits.values()):
             yield dict(card, matches=hits)
 
@@ -91,20 +123,58 @@ def markdown(items):
     return "\n".join(rows)
 
 
+def csv_catalog(items):
+    """Export only display fields. Prefix potential spreadsheet formulas."""
+    def cell(value):
+        value = re.sub(r"[\x00-\x1f]", " ", value)
+        if fold(value).lstrip(" \t\ufeff").startswith(("=", "+", "-", "@")):
+            return "'" + value
+        return value
+
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, lineterminator="\n", quoting=csv.QUOTE_ALL)
+    writer.writerow(["id", "name", "model", "category", "tags"])
+    for x in items:
+        values = (x["id"], x["name"], x["model"], x["category"], ", ".join(x["tags"]))
+        writer.writerow(map(cell, values))
+    return output.getvalue().removesuffix("\n")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--version", action="version", version="LabParts 0.1.0")
     ap.add_argument("root", type=Path, help="folder containing *.part.md cards")
     ap.add_argument("terms", nargs="*", help="all terms must match unless --any is used")
     ap.add_argument("--any", action="store_true", help="match at least one search term")
-    ap.add_argument("--format", choices=["text", "json", "md"], default="text")
+    ap.add_argument("--check", action="store_true", help="validate all cards and report problems")
+    ap.add_argument("--tag", action="append", default=[], help="require an exact tag, repeat for AND")
+    ap.add_argument("--category", help="require an exact category")
+    ap.add_argument("--format", choices=["text", "json", "md", "csv"], default="text")
     ap.add_argument("--out", type=Path, help="create a new file")
     args = ap.parse_intermixed_args(argv)
     try:
-        matches = list(search(catalog(args.root), args.terms, args.any))
+        if args.check:
+            if (args.terms or args.any or args.tag or args.category is not None
+                    or args.out or args.format not in ("text", "json")):
+                raise ValueError("--check accepts only a folder and --format text or json")
+            items, errors = scan(args.root)
+            if args.format == "json":
+                print(json.dumps({"parsed": len(items), "errors": errors}, indent=2))
+            else:
+                print(f"Parsed {len(items)} cards, {len(errors)} problems")
+                for error in errors:
+                    print(diagnostic(error))
+            return 2 if errors else 0
+        if any(not tag.strip() for tag in args.tag):
+            raise ValueError("empty tag")
+        matches = list(search(catalog(args.root), args.terms, args.any,
+                              tags=args.tag, category=args.category))
         if args.format == "json":
             text = json.dumps(matches, ensure_ascii=False, indent=2)
         elif args.format == "md":
             text = markdown(matches)
+        elif args.format == "csv":
+            text = csv_catalog(matches)
         else:
             text = "\n".join(
                 f"{x['id']}\t{x['name']}\t{x['path']}" for x in matches) or "No matching cards."

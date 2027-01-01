@@ -1,10 +1,11 @@
+import csv
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 
 from labparts import catalog, linked, main, markdown, search
 
@@ -53,6 +54,69 @@ class PartsTests(unittest.TestCase):
 
     def test_empty(self):
         self.assertEqual(catalog(self.root), [])
+
+    def test_exact_filters(self):
+        items = catalog(self.examples)
+        self.assertFalse(list(search(items, [], tags=["ana"])))
+        self.assertFalse(list(search(items, [], category="sensor")))
+        self.assertFalse(list(search(items, [], tags=["analog", "missing"])))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            status = main([str(self.examples), "--tag", "ＡＮＡＬＯＧ", "LUMI", "--any",
+                           "meter", "--category", "sensors", "--tag", "光学", "--format", "json"])
+        self.assertEqual(status, 0)
+        self.assertEqual([x["id"] for x in json.loads(out.getvalue())], ["DEMO-01"])
+
+    def test_check_all_errors_and_no_partial_export(self):
+        self.add()
+        self.add("ID: a", "copy.part.md")
+        self.add("", "bad.part.md")
+        (self.root / "broken.part.md").write_bytes(b"\xff")
+        report = io.StringIO()
+        with redirect_stdout(report):
+            self.assertEqual(main([str(self.root), "--check", "--format", "json"]), 2)
+        data = json.loads(report.getvalue())
+        self.assertEqual(data["parsed"], 2)
+        self.assertEqual(len(data["errors"]), 3)
+        self.assertEqual(data["errors"][-1]["paths"], ["copy.part.md", "one.part.md"])
+        self.assertNotIn("Private body", report.getvalue())
+        self.assertNotIn(self.root.name, report.getvalue())
+        target = self.root / "report.csv"
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(main([str(self.root), "--format", "csv", "--out", str(target)]), 2)
+        self.assertFalse(target.exists())
+
+    def test_check_success_and_invalid_combination(self):
+        with redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(main([str(self.examples), "--check"]), 0)
+        self.assertIn("2 cards, 0 problems", report.getvalue())
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(main([str(self.examples), "--check", "--tag", "a"]), 2)
+
+    def test_csv_safety(self):
+        card = self.add()
+        card.write_text('# =1+1\nID: A\nCategory: ＠test\nModel: +"x,y"\n'
+                        'Tags: -A，光学\n## Hidden heading\nPrivate body', encoding="utf-8")
+        out = self.root / "catalog.csv"
+        args = [str(self.root), "--format", "csv", "--out", str(out)]
+        self.assertEqual(main(args), 0)
+        with out.open(encoding="utf-8", newline="") as src:
+            rows = list(csv.reader(src))
+        self.assertEqual(rows[0], ["id", "name", "model", "category", "tags"])
+        self.assertEqual(rows[1], ["A", "'=1+1", "'+\"x,y\"", "'＠test", "'-A, 光学"])
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(main(args), 2)
+
+    def test_csv_empty(self):
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main([str(self.examples), "--format", "csv", "--tag", "absent"]), 0)
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+
+    def test_version(self):
+        with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as status:
+            main(["--version"])
+        self.assertEqual(status.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), "LabParts 0.1.0")
 
     def test_export(self):
         self.add()
